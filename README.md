@@ -1,67 +1,88 @@
-## Untarjs
+# untarjs
 
-Fetching and unpacking archives. This package uses compiled `libarchive` into wasm and supports: tar, bzip2, zstd, zlib, zip, ustar, pax, v7, gnutar, cpio, mtree.
+Fetch and unpack archives in the browser and in Node.js, using [libarchive](https://www.libarchive.org/) compiled to WebAssembly.
 
-> Note: To add the support of another archive format,  `libarchive` should be compiled again with `--with-[name-archive-lib]` into wasm here [Libarchive recipe](https://github.com/emscripten-forge/recipes/blob/main/recipes/recipes_emscripten/libarchive/build.sh#L11) and then run `yarn run build` in this project to make new unpack.js and unpack.wasm files.
+- **Archive formats:** tar (ustar, pax, v7, GNU tar), zip, cpio, mtree
+- **Compression:** gzip (zlib), bzip2, zstd
+- **Conda packages:** `.tar.bz2` and `.conda`
 
-## Using
+## Installation
 
-This package has 2 methods:
-- extract(url) - downloads an archive through the url and returns extracted data as an object representing the file structure:
-```
-{
-    "file1": Uint8Array
-    "info/paths.json":  Uint8Array,
-    ...
-}
-```
-- exctractData(data) - accepts Uint8Array archive data and returns exracted data in the same format which `extract` method does.
-- extractWithMetadata(url) / extractDataWithMetadata(data) - same as above, but every file also comes with its metadata:
-```
-{
-    "bin/run.sh": {
-        data: Uint8Array,
-        metadata: {
-            mode: 0o755,          // permission bits
-            type: "file",         // "file" | "directory" | "symlink" | "hardlink" | "other"
-            size: 18,             // size of the extracted data in bytes
-            mtime: 1700000000,    // modification time, in seconds since the Unix epoch
-            uid: 1000,
-            gid: 100,
-            linkTarget: undefined // target of the link, for symlinks and hardlinks
-        }
-    },
-    ...
-}
-```
-
-The example of using:
 ```sh
-import { initUntarJS } from "@emscripten-forge/untarjs";
+npm install @emscripten-forge/untarjs
+```
+
+## Usage
+
+```js
+import { initUntarJS } from '@emscripten-forge/untarjs';
 
 const untarjs = await initUntarJS();
 
-const condaPackageUrl = 'https://conda.anaconda.org/conda-forge/linux-64/_libgcc_mutex-0.1-conda_forge.tar.bz2';
-untarjs.extract(condaPackageUrl).then((files)=>{
-    console.log(files);
-});
+const files = await untarjs.extract(
+  'https://conda.anaconda.org/conda-forge/linux-64/_libgcc_mutex-0.1-conda_forge.tar.bz2'
+);
+
+console.log(Object.keys(files)); // ['info/paths.json', 'info/index.json', ...]
 ```
-> Note: If this package is used in the project where Webpack is used then webpack.config should include next:
-> ```
-> resolve: {
->    fallback: {
->      "path": require.resolve("path-browserify"),
->      "crypto": require.resolve("crypto-browserify"),
->      "stream": require.resolve("stream-browserify"),
->      "buffer": require.resolve("buffer/"),
->      "process": require.resolve("process/browser"),
->      "assert": require.resolve("assert/"),
->      "http": require.resolve("stream-http"),
->      "https": require.resolve("https-browserify"),
->      "os": require.resolve("os-browserify/browser"),
->      "url": require.resolve("url/"),
->      "fs": require.resolve("browserify-fs"),
->      "vm": require.resolve("vm-browserify")
->    }
->  },
-> ```
+
+Archives are read in a single streaming pass: the WebAssembly memory only needs to hold the archive itself, not its extracted content.
+
+## API
+
+### `initUntarJS(locateWasm?)`
+
+Loads the WebAssembly module and returns the API below. The optional `locateWasm(file)` callback returns the URL (or path) of `unpack.wasm`, if your setup serves it from a custom location.
+
+### `extract(url)` / `extractData(data, decompressionOnly = false)`
+
+`extract` downloads the archive at `url`, `extractData` takes the archive content as a `Uint8Array`. Both resolve to an object mapping each file path to its content:
+
+```js
+{
+  'info/index.json': Uint8Array,
+  'lib/libfoo.so': Uint8Array,
+  ...
+}
+```
+
+With `decompressionOnly`, the data is only decompressed (e.g. a single `.gz` file), and the result has a single `data` entry. `extract` uses this mode for URLs which do not end with `.conda`, `.tar.bz2`, `.tar.gz` or `.zip`.
+
+### `extractWithMetadata(url)` / `extractDataWithMetadata(data, decompressionOnly = false)`
+
+Same as above, but every file also comes with its metadata:
+
+```js
+{
+  'bin/run.sh': {
+    data: Uint8Array,
+    metadata: {
+      mode: 0o755,           // permission bits
+      type: 'file',          // 'file' | 'directory' | 'symlink' | 'hardlink' | 'other'
+      size: 18,              // size of the extracted data, in bytes
+      mtime: 1700000000,     // modification time, in seconds since the Unix epoch
+      uid: 1000,
+      gid: 100,
+      linkTarget: undefined  // target of the link, for symlinks and hardlinks
+    }
+  },
+  ...
+}
+```
+
+### Symlinks
+
+Symlinks are resolved to the data of their target, and share the same `Uint8Array` with it: mutating one also mutates the other. Symlinks which cannot be resolved are skipped.
+
+## Development
+
+```sh
+micromamba create -f environment.yml
+micromamba activate untarjs
+yarn install
+
+yarn run build  # compiles the TypeScript sources and unpack.c to WebAssembly
+yarn run test
+```
+
+The build downloads `libarchive` and its compression libraries from [emscripten-forge](https://github.com/emscripten-forge/recipes). Supporting another format or compression requires building `libarchive` with it (see the [libarchive recipe](https://github.com/emscripten-forge/recipes/blob/main/recipes/recipes_emscripten/libarchive/build.sh)) before running `yarn run build` again.

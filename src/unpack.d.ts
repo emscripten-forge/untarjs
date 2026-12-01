@@ -1,14 +1,19 @@
 export interface IWasmModule {
   wasmMemory: WebAssembly.Memory;
-  _free_extracted_archive(resultPtr: number): void;
-  UTF8ToString(filenamePtr: number): string;
+  UTF8ToString(ptr: number): string;
   _malloc(size: number): number;
   _free(ptr: number): void;
-  _extract(
+  _reader_open(
     inputPtr: number,
     inputSize: number,
     decompressionOnly: boolean
   ): number;
+  _reader_next(readerPtr: number): number;
+  _reader_read(readerPtr: number): number;
+  _reader_chunk(readerPtr: number): number;
+  _reader_status(readerPtr: number): number;
+  _reader_error(readerPtr: number): number;
+  _reader_close(readerPtr: number): void;
   getValue(ptr: number, type: string): number;
 }
 

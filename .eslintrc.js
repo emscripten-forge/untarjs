@@ -61,6 +61,7 @@ module.exports = {
       'id-match': ['error', '^[a-zA-Z_]+[a-zA-Z0-9_]*$'],
       'no-inner-declarations': 'off',
       'no-prototype-builtins': 'off',
+      'no-constant-condition': ['error', { checkLoops: false }],
       'no-control-regex': 'warn',
       'no-undef': 'warn',
       'no-case-declarations': 'warn',
