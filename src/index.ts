@@ -8,19 +8,18 @@ import {
 } from './types';
 
 /**
- * Size in bytes of the FileData struct from unpack.c, and the offsets of its fields
+ * Offsets of the fields of the FileData struct from unpack.c
  */
-const FILE_DATA_SIZE = 40;
 const FILE_DATA_OFFSETS = {
   filename: 0,
-  data: 4,
-  dataSize: 8,
-  mode: 12,
-  fileType: 16,
-  linkname: 20,
-  mtime: 24,
+  linkname: 4,
+  mode: 8,
+  fileType: 12,
+  mtime: 16,
+  size: 24,
   uid: 32,
-  gid: 36
+  gid: 36,
+  dataSource: 40
 };
 
 /**
@@ -48,115 +47,162 @@ export const initUntarJS = async (
 ): Promise<IUnpackJSAPI> => {
   const wasmModule = await initializeWasm(locateWasm);
 
+  /**
+   * Reads the archive entries one by one, calling `onFile` for each of them.
+   *
+   * The archive is read in a streaming way by unpack.c: the data of the entries is decompressed chunk by chunk
+   * into a fixed size buffer of the WebAssembly memory, and copied into JavaScript memory.
+   * This way the WebAssembly memory (which never shrinks) only needs to hold the archive itself.
+   */
   const extractEntries = (
     data: Uint8Array,
     decompressionOnly: boolean,
     onFile: (filename: string, data: Uint8Array, filePtr: number) => void
   ): void => {
     /**Since WebAssembly, memory is accessed using pointers
-      and the first parameter of extract method from unpack.c, which is Uint8Array of file data, should be a pointer
+      and the first parameter of reader_open from unpack.c, which is Uint8Array of file data, should be a pointer
       so we have to allocate memory for file data
     **/
-    let inputPtr: number | null = wasmModule._malloc(data.length);
-    new Uint8Array(wasmModule.wasmMemory.buffer).set(data, inputPtr);
+    const inputPtr = wasmModule._malloc(data.length);
+    if (!inputPtr && data.length) {
+      throw new Error('Memory allocation error for the archive data.');
+    }
+    let readerPtr = 0;
 
-    let resultPtr: number | null = wasmModule._extract(
-      inputPtr,
-      data.length,
-      decompressionOnly
-    );
-    /**
-     * Since extract returns a pointer that refers to an instance of the ExtractedArchive in unpack.c
-        typedef struct {
-          FileData* files;
-          size_t fileCount;
-          int status;
-          char* error_message;
-        } ExtractedArchive;
-
-      its fields are laid out in memory sequentially. Based on this and types each field will take 4 bytes:
-
-          4 bytes        4 bytes         4 bytes         4 bytes
-      ---------------|---------------|---------------|---------------
-    files            fileCount         status        error_message
-
-      `resultPtr` points to the beginning of the ExtractedArchive structure in WebAssembly memory
-      and in order to get pointer of statusPtr we need to calculate it as: 0(offset of file pointer) + 4 (offset of fileCount) + 4 (offset for status)
-      'status' field and pointer of `error_message` are 32-bit signed integer
-    */
-    let statusPtr: number | null = wasmModule.getValue(resultPtr + 8, 'i32');
-    let errorMessagePtr: number | null = resultPtr + 12;
-    if (statusPtr !== 1) {
-      const errorMessage = wasmModule.UTF8ToString(errorMessagePtr);
-      console.error(
-        'Extraction failed with status:',
-        statusPtr,
-        'Error:',
-        errorMessage
+    const throwReaderError = (): never => {
+      const errorMessage = wasmModule.UTF8ToString(
+        wasmModule._reader_error(readerPtr)
       );
-      wasmModule._free(inputPtr);
-      wasmModule._free_extracted_archive(resultPtr);
-      inputPtr = null;
-      resultPtr = null;
-      errorMessagePtr = null;
+      console.error('Extraction failed with status: 0 Error:', errorMessage);
       throw new Error(errorMessage);
+    };
+
+    try {
+      new Uint8Array(wasmModule.wasmMemory.buffer).set(data, inputPtr);
+      readerPtr = wasmModule._reader_open(
+        inputPtr,
+        data.length,
+        decompressionOnly
+      );
+      if (!readerPtr) {
+        throw new Error('Memory allocation error for the archive reader.');
+      }
+      if (wasmModule._reader_status(readerPtr) !== 1) {
+        throwReaderError();
+      }
+      const chunkPtr = wasmModule._reader_chunk(readerPtr);
+
+      /**
+       * Reads the data of the current entry, `size` is the announced size (-1 if unknown)
+       */
+      const readData = (size: number): Uint8Array => {
+        // Data is copied into `buffer` when the size is known, into `chunks` otherwise
+        let buffer: Uint8Array | null = size >= 0 ? new Uint8Array(size) : null;
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+
+        while (true) {
+          const chunkLength = wasmModule._reader_read(readerPtr);
+          if (chunkLength < 0) {
+            throwReaderError();
+          }
+          if (chunkLength === 0) {
+            break;
+          }
+          // Note: the memory buffer must be accessed after the call, as the memory may have grown
+          const chunk = new Uint8Array(
+            wasmModule.wasmMemory.buffer,
+            chunkPtr,
+            chunkLength
+          );
+          if (buffer && length + chunkLength <= buffer.length) {
+            buffer.set(chunk, length);
+          } else {
+            if (buffer) {
+              // More data than announced
+              chunks.push(buffer.subarray(0, length));
+              buffer = null;
+            }
+            chunks.push(chunk.slice());
+          }
+          length += chunkLength;
+        }
+
+        if (buffer) {
+          return length === buffer.length ? buffer : buffer.slice(0, length);
+        }
+        if (chunks.length === 1 && chunks[0].length === length) {
+          return chunks[0];
+        }
+        const result = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          result.set(chunk, offset);
+          offset += chunk.length;
+        }
+        return result;
+      };
+
+      // Data of the entries in the order they were returned, symlinks share the data of their target
+      const entriesData: Uint8Array[] = [];
+
+      while (true) {
+        /**
+         * reader_next returns a pointer to a FileData struct from unpack.c (or 0 when there is no entry left)
+            typedef struct {
+              char* filename;
+              char* linkname;
+              uint32_t mode;
+              uint32_t file_type;
+              double mtime;
+              double size;
+              int32_t uid;
+              int32_t gid;
+              int32_t data_source;
+            } FileData;
+
+          its fields are laid out in memory sequentially (see FILE_DATA_OFFSETS):
+
+            4 bytes    4 bytes    4 bytes  4 bytes     8 bytes  8 bytes  4 bytes  4 bytes  4 bytes
+          -----------|----------|--------|-----------|--------|--------|--------|--------|------------
+          filename     linkname   mode     file_type   mtime    size     uid      gid      data_source
+
+          The struct is owned by the reader and is only valid until the next call to reader_next.
+        */
+        const filePtr = wasmModule._reader_next(readerPtr);
+        if (!filePtr) {
+          break;
+        }
+
+        const filename = wasmModule.UTF8ToString(
+          wasmModule.getValue(filePtr + FILE_DATA_OFFSETS.filename, 'i32')
+        );
+        const dataSource = wasmModule.getValue(
+          filePtr + FILE_DATA_OFFSETS.dataSource,
+          'i32'
+        );
+
+        // Resolved symlinks share the data of the entry they point to
+        const fileData =
+          dataSource >= 0
+            ? entriesData[dataSource]
+            : readData(
+                wasmModule.getValue(filePtr + FILE_DATA_OFFSETS.size, 'double')
+              );
+        entriesData.push(fileData);
+
+        onFile(filename, fileData, filePtr);
+      }
+
+      if (wasmModule._reader_status(readerPtr) !== 1) {
+        throwReaderError();
+      }
+    } finally {
+      if (readerPtr) {
+        wasmModule._reader_close(readerPtr);
+      }
+      wasmModule._free(inputPtr);
     }
-    const filesPtr = wasmModule.getValue(resultPtr, 'i32');
-    const fileCount = wasmModule.getValue(resultPtr + 4, 'i32');
-
-    /**
-     * FilesPtr is a pointer that refers to an array of FileData in unpack.c
-        typedef struct {
-          char* filename;
-          uint8_t* data;
-          size_t data_size;
-          uint32_t mode;
-          uint32_t file_type;
-          char* linkname;
-          double mtime;
-          int32_t uid;
-          int32_t gid;
-        } FileData;
-
-      its fields are laid out in memory sequentially (see FILE_DATA_OFFSETS):
-
-        4 bytes    4 bytes   4 bytes     4 bytes  4 bytes     4 bytes    8 bytes  4 bytes  4 bytes
-      -----------|---------|-----------|--------|-----------|----------|--------|--------|--------
-      filename     data      data_size   mode     file_type   linkname   mtime    uid      gid
-
-    `filesPtr + i * FILE_DATA_SIZE` calculates the memory address of the i-th FileData element in the array
-      where `FILE_DATA_SIZE` is the size of each FileData structure in memory in bytes (40)
-    */
-
-    for (let i = 0; i < fileCount; i++) {
-      const fileDataPtr = filesPtr + i * FILE_DATA_SIZE;
-      const filenamePtr = wasmModule.getValue(
-        fileDataPtr + FILE_DATA_OFFSETS.filename,
-        'i32'
-      );
-      const dataSize = wasmModule.getValue(
-        fileDataPtr + FILE_DATA_OFFSETS.dataSize,
-        'i32'
-      );
-      const dataPtr = wasmModule.getValue(
-        fileDataPtr + FILE_DATA_OFFSETS.data,
-        'i32'
-      );
-      const filename = wasmModule.UTF8ToString(filenamePtr);
-      const fileData = new Uint8Array(
-        wasmModule.wasmMemory.buffer,
-        dataPtr,
-        dataSize
-      );
-      const fileDataCopy = fileData.slice(0);
-      onFile(filename, fileDataCopy, fileDataPtr);
-    }
-
-    wasmModule._free(inputPtr);
-    wasmModule._free_extracted_archive(resultPtr);
-    inputPtr = null;
-    resultPtr = null;
-    errorMessagePtr = null;
   };
 
   const readMetadata = (fileDataPtr: number, size: number): IFileMetadata => {

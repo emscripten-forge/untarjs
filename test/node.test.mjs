@@ -1,12 +1,40 @@
 import { before, describe, it } from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { register } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { expect } from 'earl';
-import unpack from '../lib/unpack.js';
+
+// Makes lib/ (bundler-oriented ESM) loadable by Node, see lib-loader-hooks.mjs
+register('./lib-loader-hooks.mjs', import.meta.url);
+const { initUntarJS } = await import('../lib/index.js');
 
 const wasmPath = fileURLToPath(new URL('../lib/unpack.wasm', import.meta.url));
 const condaPackageUrl =
   'https://conda.anaconda.org/conda-forge/linux-64/_libgcc_mutex-0.1-conda_forge.tar.bz2';
+
+const MB = 1024 * 1024;
+
+/**
+ * Creates a new untarjs instance (with its own WebAssembly module), and gives access to its WebAssembly memory
+ */
+const createUntarJS = async () => {
+  let memory;
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async (...args) => {
+    const result = await instantiate(...args);
+    const instance = result.instance ?? result;
+    memory = Object.values(instance.exports).find(
+      value => value instanceof WebAssembly.Memory
+    );
+    return result;
+  };
+  try {
+    const untarjs = await initUntarJS(() => wasmPath);
+    return { untarjs, memory };
+  } finally {
+    WebAssembly.instantiate = instantiate;
+  }
+};
 
 const octal = (value, length) =>
   `${value.toString(8).padStart(length - 1, '0')}\0`;
@@ -43,200 +71,479 @@ const createTarEntry = ({
   return Buffer.concat([header, paddedContent]);
 };
 
-const createTarArchive = entries =>
+const createTar = entries =>
   Buffer.concat([...entries.map(createTarEntry), Buffer.alloc(1024)]);
 
-const createTar = (name, contents) => createTarArchive([{ name, contents }]);
+const file = (name, contents, extra = {}) => ({ name, contents, ...extra });
+const symlink = (name, target, extra = {}) => ({
+  name,
+  typeflag: '2',
+  linkname: target,
+  ...extra
+});
 
-// Must match the FileData struct layout in unpack.c
-const FILE_DATA_SIZE = 40;
-const FILE_TYPES = ['file', 'directory', 'symlink', 'hardlink', 'other'];
+const text = data => Buffer.from(data).toString();
 
-const extractFiles = (wasmModule, archive, decompressionOnly = false) => {
-  const inputPointer = wasmModule._malloc(archive.length);
-  let resultPointer = 0;
+// `printf 'Hello from bzip2\n' | bzip2 -9 | base64`
+const BZIP2_FIXTURE = Buffer.from(
+  'QlpoOTFBWSZTWaYNvysAAAJdgAAQQAAQAABAEybQECAAIpkxMJ+qEAABavGeEK91AD4u5IpwoSFMG35W',
+  'base64'
+);
+// `printf 'Hello from zstd\n' | zstd -19 | base64`
+const ZSTD_FIXTURE = Buffer.from('KLUv/QRogQAASGVsbG8gZnJvbSB6c3RkCn6L+GQ=', 'base64');
+// Zip archive with the `docs/readme.md` and `info/index.json` files, created with Python's zipfile
+const ZIP_FIXTURE = Buffer.from(
+  'UEsDBBQAAAAAAIMYIlhYgLP+GAEAABgBAAAOAAAAZG9jcy9yZWFkbWUubWQjIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKIyBaaXAgYXJjaGl2ZQojIFppcCBhcmNoaXZlCiMgWmlwIGFyY2hpdmUKUEsDBBQAAAAAAIMYIlhIQD2lEgAAABIAAAAPAAAAaW5mby9pbmRleC5qc29ueyJuYW1lIjogInppcHBlZCJ9UEsBAhQDFAAAAAAAgxgiWFiAs/4YAQAAGAEAAA4AAAAAAAAAAAAAAIABAAAAAGRvY3MvcmVhZG1lLm1kUEsBAhQDFAAAAAAAgxgiWEhAPaUSAAAAEgAAAA8AAAAAAAAAAAAAAIABRAEAAGluZm8vaW5kZXguanNvblBLBQYAAAAAAgACAHkAAACDAQAAAAA=',
+  'base64'
+);
 
-  try {
-    new Uint8Array(wasmModule.wasmMemory.buffer).set(archive, inputPointer);
-    resultPointer = wasmModule._extract(
-      inputPointer,
-      archive.length,
-      decompressionOnly
-    );
-
-    const status = wasmModule.getValue(resultPointer + 8, 'i32');
-    if (status !== 1) {
-      throw new Error(wasmModule.UTF8ToString(resultPointer + 12));
-    }
-
-    const filesPointer = wasmModule.getValue(resultPointer, 'i32');
-    const fileCount = wasmModule.getValue(resultPointer + 4, 'i32');
-    const files = {};
-
-    for (let index = 0; index < fileCount; index++) {
-      const filePointer = filesPointer + index * FILE_DATA_SIZE;
-      const filenamePointer = wasmModule.getValue(filePointer, 'i32');
-      const dataPointer = wasmModule.getValue(filePointer + 4, 'i32');
-      const dataSize = wasmModule.getValue(filePointer + 8, 'i32');
-      const linknamePointer = wasmModule.getValue(filePointer + 20, 'i32');
-      const filename = wasmModule.UTF8ToString(filenamePointer);
-      files[filename] = {
-        data: new Uint8Array(wasmModule.wasmMemory.buffer).slice(
-          dataPointer,
-          dataPointer + dataSize
-        ),
-        metadata: {
-          mode: wasmModule.getValue(filePointer + 12, 'i32') >>> 0,
-          type: FILE_TYPES[wasmModule.getValue(filePointer + 16, 'i32')],
-          linkTarget: linknamePointer
-            ? wasmModule.UTF8ToString(linknamePointer)
-            : undefined,
-          mtime: wasmModule.getValue(filePointer + 24, 'double'),
-          uid: wasmModule.getValue(filePointer + 32, 'i32'),
-          gid: wasmModule.getValue(filePointer + 36, 'i32')
-        }
-      };
-    }
-
-    return files;
-  } finally {
-    if (resultPointer) {
-      wasmModule._free_extracted_archive(resultPointer);
-    }
-    wasmModule._free(inputPointer);
-  }
-};
-
-describe('Node WASM support', () => {
-  let wasmModule;
+describe('untarjs', () => {
+  let untarjs;
 
   before(async () => {
-    wasmModule = await unpack({
-      wasmBinary: await readFile(wasmPath)
-    });
+    ({ untarjs } = await createUntarJS());
   });
 
-  it('loads the WASM file from disk and extracts an archive', () => {
-    const archive = createTar('hello.txt', 'Hello from Node');
-    const files = extractFiles(wasmModule, archive);
-
-    expect(Object.keys(files)).toEqual(['hello.txt']);
-    expect(Buffer.from(files['hello.txt'].data).toString()).toEqual(
-      'Hello from Node'
-    );
-  });
-
-  it('extracts a large file and grows WASM memory', () => {
-    const fileSize = 24 * 1024 * 1024;
-    const content = Buffer.alloc(fileSize, 0xa5);
-    const archive = createTar('large.bin', content);
-    const files = extractFiles(wasmModule, archive);
-    const extracted = files['large.bin'].data;
-    const extractedBuffer = Buffer.from(
-      extracted.buffer,
-      extracted.byteOffset,
-      extracted.byteLength
-    );
-
-    expect(extracted.length).toEqual(fileSize);
-    expect(Buffer.compare(extractedBuffer, content)).toEqual(0);
-    expect(wasmModule.wasmMemory.buffer.byteLength > 16 * 1024 * 1024).toEqual(
-      true
-    );
-  });
-
-  it('extracts the conda package from the README example', async () => {
-    const response = await fetch(condaPackageUrl, {
-      signal: AbortSignal.timeout(30_000)
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Failed to download conda package: HTTP ${response.status}`
+  describe('extraction', () => {
+    it('extracts a tar archive', async () => {
+      const files = await untarjs.extractData(
+        createTar([file('hello.txt', 'Hello from Node')])
       );
-    }
 
-    const archive = new Uint8Array(await response.arrayBuffer());
-    const files = extractFiles(wasmModule, archive);
-    const packageMetadata = JSON.parse(
-      new TextDecoder().decode(files['info/index.json'].data)
-    );
+      expect(Object.keys(files)).toEqual(['hello.txt']);
+      expect(text(files['hello.txt'])).toEqual('Hello from Node');
+    });
 
-    expect(packageMetadata.name).toEqual('_libgcc_mutex');
-    expect(packageMetadata.version).toEqual('0.1');
-  });
+    it('extracts a compressed tar archive with several entries, in order', async () => {
+      const files = await untarjs.extractData(
+        gzipSync(
+          createTar([
+            { name: 'pkg/', typeflag: '5', mode: 0o755 },
+            file('pkg/a.txt', 'A'),
+            file('pkg/empty.txt', ''),
+            file('pkg/sub/b.txt', 'B'.repeat(5000))
+          ])
+        )
+      );
 
-  it('loads the files metadata', () => {
-    const mtime = 1700000000;
-    const archive = createTarArchive([
-      { name: 'pkg/', typeflag: '5', mode: 0o755, mtime },
-      {
-        name: 'pkg/run.sh',
-        contents: '#!/bin/sh\necho hi\n',
-        mode: 0o755,
-        uid: 1000,
-        gid: 100,
-        mtime
-      },
-      { name: 'pkg/readme.txt', contents: 'readme', mode: 0o600, mtime },
-      {
-        name: 'pkg/run-link',
-        typeflag: '2',
-        linkname: 'run.sh',
-        mode: 0o777,
-        mtime
+      expect(Object.keys(files)).toEqual([
+        'pkg/',
+        'pkg/a.txt',
+        'pkg/empty.txt',
+        'pkg/sub/b.txt'
+      ]);
+      expect(files['pkg/'].length).toEqual(0);
+      expect(text(files['pkg/a.txt'])).toEqual('A');
+      expect(files['pkg/empty.txt'].length).toEqual(0);
+      expect(text(files['pkg/sub/b.txt'])).toEqual('B'.repeat(5000));
+    });
+
+    it('extracts entries larger than the internal read buffer', async () => {
+      // Not a multiple of the 1MB read chunk, with a pattern to detect misplaced chunks
+      const size = 24 * MB + 12345;
+      const content = Buffer.alloc(size);
+      for (let i = 0; i + 4 <= size; i += 4) {
+        content.writeUInt32LE(i, i);
       }
-    ]);
-    const files = extractFiles(wasmModule, archive);
+      const files = await untarjs.extractData(
+        createTar([file('large.bin', content), file('after.txt', 'after')])
+      );
 
-    expect(files['pkg/'].metadata).toEqual({
-      mode: 0o755,
-      type: 'directory',
-      linkTarget: undefined,
-      mtime,
-      uid: 0,
-      gid: 0
+      expect(files['large.bin'].length).toEqual(size);
+      expect(Buffer.compare(Buffer.from(files['large.bin']), content)).toEqual(0);
+      expect(text(files['after.txt'])).toEqual('after');
     });
-    expect(files['pkg/run.sh'].metadata).toEqual({
-      mode: 0o755,
-      type: 'file',
-      linkTarget: undefined,
-      mtime,
-      uid: 1000,
-      gid: 100
-    });
-    expect(files['pkg/readme.txt'].metadata.mode).toEqual(0o600);
-    expect(files['pkg/readme.txt'].metadata.type).toEqual('file');
 
-    // Symlinks are resolved: they get the target data and their own metadata
-    expect(Buffer.from(files['pkg/run-link'].data).toString()).toEqual(
-      '#!/bin/sh\necho hi\n'
-    );
-    expect(files['pkg/run-link'].metadata).toEqual({
-      mode: 0o777,
-      type: 'symlink',
-      linkTarget: 'run.sh',
-      mtime,
-      uid: 0,
-      gid: 0
+    it('extracts a zip archive', async () => {
+      const files = await untarjs.extractData(ZIP_FIXTURE);
+
+      expect(Object.keys(files)).toEqual(['docs/readme.md', 'info/index.json']);
+      expect(text(files['docs/readme.md'])).toEqual('# Zip archive\n'.repeat(20));
+      expect(JSON.parse(text(files['info/index.json']))).toEqual({
+        name: 'zipped'
+      });
+    });
+
+    it('returns entries which do not share memory with each other', async () => {
+      const files = await untarjs.extractData(
+        createTar([file('a.txt', 'aaaa'), file('b.txt', 'bbbb')])
+      );
+
+      expect(files['a.txt'].buffer === files['b.txt'].buffer).toEqual(false);
+      files['a.txt'][0] = 0x7a;
+      expect(text(files['b.txt'])).toEqual('bbbb');
+    });
+
+    it('keeps the last entry when a path appears twice', async () => {
+      const files = await untarjs.extractData(
+        createTar([file('dup.txt', 'first'), file('dup.txt', 'second')])
+      );
+
+      expect(Object.keys(files)).toEqual(['dup.txt']);
+      expect(text(files['dup.txt'])).toEqual('second');
+    });
+
+    it('returns an empty object for empty data', async () => {
+      expect(await untarjs.extractData(new Uint8Array(0))).toEqual({});
     });
   });
 
-  it('loads the conda package files metadata', async () => {
-    const response = await fetch(condaPackageUrl, {
-      signal: AbortSignal.timeout(30_000)
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Failed to download conda package: HTTP ${response.status}`
+  describe('symlinks', () => {
+    it('resolves symlinks to the data of their target', async () => {
+      const files = await untarjs.extractData(
+        createTar([
+          // The symlink comes before its target in the archive
+          symlink('lib/libfoo.so', 'libfoo.so.1'),
+          file('lib/libfoo.so.1', 'libfoo'),
+          file('lib/sub/data.txt', 'data'),
+          symlink('lib/data-link', 'sub/data.txt')
+        ])
       );
-    }
 
-    const archive = new Uint8Array(await response.arrayBuffer());
-    const files = extractFiles(wasmModule, archive);
-    const metadata = files['info/index.json'].metadata;
+      // Symlinks are returned after the other entries
+      expect(Object.keys(files)).toEqual([
+        'lib/libfoo.so.1',
+        'lib/sub/data.txt',
+        'lib/libfoo.so',
+        'lib/data-link'
+      ]);
+      expect(text(files['lib/libfoo.so'])).toEqual('libfoo');
+      expect(text(files['lib/data-link'])).toEqual('data');
+    });
 
-    expect(metadata.type).toEqual('file');
-    expect(metadata.mode & 0o400).toEqual(0o400);
-    expect(metadata.mtime > 0).toEqual(true);
+    it('shares the data of the symlink target instead of copying it', async () => {
+      const files = await untarjs.extractData(
+        createTar([
+          file('dir/target.txt', 'shared'),
+          symlink('dir/link', 'target.txt')
+        ])
+      );
+
+      expect(text(files['dir/link'])).toEqual('shared');
+      expect(files['dir/link'] === files['dir/target.txt']).toEqual(true);
+    });
+
+    it('resolves chains of symlinks', async () => {
+      const files = await untarjs.extractData(
+        createTar([
+          symlink('bin/python', 'python3'),
+          symlink('bin/python3', 'python3.13'),
+          file('bin/python3.13', 'interpreter'),
+          symlink('bin/py', 'python')
+        ])
+      );
+
+      expect(text(files['bin/python'])).toEqual('interpreter');
+      expect(text(files['bin/python3'])).toEqual('interpreter');
+      expect(text(files['bin/py'])).toEqual('interpreter');
+    });
+
+    it('skips symlinks which cannot be resolved', async () => {
+      const files = await untarjs.extractData(
+        createTar([
+          file('dir/file.txt', 'content'),
+          file('dir/empty.txt', ''),
+          symlink('dir/dangling', 'missing.txt'),
+          symlink('dir/to-empty', 'empty.txt'),
+          symlink('dir/loop-a', 'loop-b'),
+          symlink('dir/loop-b', 'loop-a'),
+          // Paths are not normalized: `..`, absolute targets and symlinks at the root
+          // of the archive (resolved as `./target`) are not supported
+          symlink('dir/sub/parent', '../file.txt'),
+          symlink('dir/absolute', '/dir/file.txt'),
+          file('root.txt', 'root'),
+          symlink('root-link', 'root.txt'),
+          symlink('dir/ok', 'file.txt')
+        ])
+      );
+
+      expect(Object.keys(files)).toEqual([
+        'dir/file.txt',
+        'dir/empty.txt',
+        'root.txt',
+        'dir/ok'
+      ]);
+    });
+
+    it('resolves many symlinks', async () => {
+      const count = 5000;
+      const entries = [];
+      for (let i = 0; i < count; i++) {
+        entries.push(file(`lib/libpkg${i}.so.1.2.3`, `library ${i}`));
+      }
+      for (let i = 0; i < count; i++) {
+        entries.push(symlink(`lib/libpkg${i}.so.1`, `libpkg${i}.so.1.2.3`));
+        entries.push(symlink(`lib/libpkg${i}.so`, `libpkg${i}.so.1`));
+      }
+      const files = await untarjs.extractData(gzipSync(createTar(entries)));
+
+      expect(Object.keys(files).length).toEqual(3 * count);
+      for (let i = 0; i < count; i++) {
+        expect(text(files[`lib/libpkg${i}.so`])).toEqual(`library ${i}`);
+        expect(text(files[`lib/libpkg${i}.so.1`])).toEqual(`library ${i}`);
+      }
+    });
+  });
+
+  describe('decompression only', () => {
+    it('decompresses gzip data', async () => {
+      const files = await untarjs.extractData(gzipSync('Hello from gzip\n'), true);
+
+      expect(Object.keys(files)).toEqual(['data']);
+      expect(text(files['data'])).toEqual('Hello from gzip\n');
+    });
+
+    it('decompresses bzip2 data', async () => {
+      const files = await untarjs.extractData(BZIP2_FIXTURE, true);
+
+      expect(text(files['data'])).toEqual('Hello from bzip2\n');
+    });
+
+    it('decompresses zstd data', async () => {
+      const files = await untarjs.extractData(ZSTD_FIXTURE, true);
+
+      expect(text(files['data'])).toEqual('Hello from zstd\n');
+    });
+
+    it('decompresses large data', async () => {
+      // Text content (binary patterns may be detected as nested compressed data by libarchive)
+      const lines = [];
+      for (let i = 0; i < 200000; i++) {
+        lines.push(`line ${i}\n`);
+      }
+      const content = Buffer.from(lines.join(''));
+      const size = 40 * MB + 7;
+      const large = Buffer.alloc(size);
+      for (let offset = 0; offset < size; offset += content.length) {
+        content.copy(large, offset);
+      }
+      const files = await untarjs.extractData(gzipSync(large), true);
+
+      expect(files['data'].length).toEqual(size);
+      expect(Buffer.compare(Buffer.from(files['data']), large)).toEqual(0);
+    });
+
+    it('returns uncompressed data as is', async () => {
+      const files = await untarjs.extractData(Buffer.from('plain text'), true);
+
+      expect(text(files['data'])).toEqual('plain text');
+    });
+  });
+
+  describe('metadata', () => {
+    it('loads the files metadata', async () => {
+      const mtime = 1700000000;
+      const files = await untarjs.extractDataWithMetadata(
+        createTar([
+          { name: 'pkg/', typeflag: '5', mode: 0o755, mtime },
+          file('pkg/run.sh', '#!/bin/sh\necho hi\n', {
+            mode: 0o755,
+            uid: 1000,
+            gid: 100,
+            mtime
+          }),
+          file('pkg/readme.txt', 'readme', { mode: 0o600, mtime }),
+          symlink('pkg/run-link', 'run.sh', { mode: 0o777, mtime }),
+          {
+            name: 'pkg/hard.txt',
+            typeflag: '1',
+            linkname: 'pkg/readme.txt',
+            mtime
+          }
+        ])
+      );
+
+      expect(files['pkg/'].metadata).toEqual({
+        mode: 0o755,
+        type: 'directory',
+        size: 0,
+        mtime,
+        uid: 0,
+        gid: 0
+      });
+      expect(files['pkg/run.sh'].metadata).toEqual({
+        mode: 0o755,
+        type: 'file',
+        size: 18,
+        mtime,
+        uid: 1000,
+        gid: 100
+      });
+      expect(files['pkg/readme.txt'].metadata.mode).toEqual(0o600);
+      expect(files['pkg/readme.txt'].metadata.type).toEqual('file');
+
+      // Symlinks are resolved: they get the target data and their own metadata
+      expect(text(files['pkg/run-link'].data)).toEqual('#!/bin/sh\necho hi\n');
+      expect(files['pkg/run-link'].metadata).toEqual({
+        mode: 0o777,
+        type: 'symlink',
+        size: 18,
+        mtime,
+        uid: 0,
+        gid: 0,
+        linkTarget: 'run.sh'
+      });
+
+      // Hardlinks are not resolved
+      expect(files['pkg/hard.txt'].data.length).toEqual(0);
+      expect(files['pkg/hard.txt'].metadata.type).toEqual('hardlink');
+      expect(files['pkg/hard.txt'].metadata.linkTarget).toEqual('pkg/readme.txt');
+    });
+
+    it('returns the same files as extractData', async () => {
+      const archive = createTar([
+        file('a.txt', 'A'),
+        symlink('link', 'a.txt'),
+        file('b.txt', 'B')
+      ]);
+      const files = await untarjs.extractData(archive);
+      const filesWithMetadata = await untarjs.extractDataWithMetadata(archive);
+
+      expect(Object.keys(filesWithMetadata)).toEqual(Object.keys(files));
+      for (const [name, data] of Object.entries(files)) {
+        expect(text(filesWithMetadata[name].data)).toEqual(text(data));
+      }
+    });
+  });
+
+  describe('errors', () => {
+    const silenceConsoleError = async callback => {
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        return await callback();
+      } finally {
+        console.error = consoleError;
+      }
+    };
+
+    it('throws on unrecognized archives', async () => {
+      await silenceConsoleError(async () => {
+        await expect(
+          untarjs.extractData(Buffer.from('this is not an archive'))
+        ).toBeRejectedWith('Unrecognized archive format');
+      });
+    });
+
+    it('throws on truncated archives', async () => {
+      const archive = gzipSync(
+        createTar([file('random.bin', Buffer.alloc(300000, 'x')), file('b', 'b')])
+      );
+      const random = Buffer.alloc(300000);
+      for (let i = 0; i < random.length; i++) {
+        random[i] = (i * 2654435761) >>> 24;
+      }
+      const incompressible = createTar([file('random.bin', random)]);
+
+      await silenceConsoleError(async () => {
+        await expect(
+          untarjs.extractData(incompressible.subarray(0, 150000))
+        ).toBeRejectedWith('Truncated tar archive');
+        await expect(
+          untarjs.extractData(archive.subarray(0, archive.length - 100))
+        ).toBeRejected();
+      });
+
+      // The instance is still usable
+      const files = await untarjs.extractData(createTar([file('ok.txt', 'ok')]));
+      expect(text(files['ok.txt'])).toEqual('ok');
+    });
+  });
+
+  describe('memory', () => {
+    it('does not hold the extracted data in the WebAssembly memory', async () => {
+      const { untarjs, memory } = await createUntarJS();
+      const initialMemory = memory.buffer.byteLength;
+
+      // 4 x 16MB of highly compressible data, the archive itself is small
+      const entries = [];
+      for (let i = 0; i < 4; i++) {
+        entries.push(file(`blob${i}.bin`, Buffer.alloc(16 * MB, i)));
+      }
+      const archive = gzipSync(createTar(entries));
+      expect(archive.length < MB).toEqual(true);
+
+      const files = await untarjs.extractData(archive);
+      for (let i = 0; i < 4; i++) {
+        expect(files[`blob${i}.bin`].length).toEqual(16 * MB);
+        expect(files[`blob${i}.bin`].every(byte => byte === i)).toEqual(true);
+      }
+      expect(memory.buffer.byteLength).toEqual(initialMemory);
+
+      // Same for decompression only
+      const decompressed = await untarjs.extractData(
+        gzipSync(Buffer.alloc(48 * MB, 7)),
+        true
+      );
+      expect(decompressed['data'].length).toEqual(48 * MB);
+      expect(memory.buffer.byteLength).toEqual(initialMemory);
+    });
+
+    it('does not leak memory', async () => {
+      const { untarjs, memory } = await createUntarJS();
+      const entries = [];
+      for (let i = 0; i < 2000; i++) {
+        const dir = `some/quite/long/directory/name/to/use/memory/${i}`;
+        entries.push(file(`${dir}/file.txt`, `content ${i}`.repeat(50)));
+        entries.push(symlink(`${dir}/link`, 'file.txt'));
+        entries.push(symlink(`${dir}/dangling`, 'missing'));
+      }
+      const archive = gzipSync(createTar(entries));
+      // Truncated in the middle of the data of the last entry
+      const tar = createTar([...entries, file('big.bin', Buffer.alloc(100000, 1))]);
+      const truncated = tar.subarray(0, tar.length - 60000);
+
+      const run = async () => {
+        const files = await untarjs.extractDataWithMetadata(archive);
+        expect(Object.keys(files).length).toEqual(4000);
+        const consoleError = console.error;
+        console.error = () => {};
+        try {
+          await expect(untarjs.extractData(truncated)).toBeRejected();
+        } finally {
+          console.error = consoleError;
+        }
+      };
+
+      await run();
+      const memoryAfterFirstRun = memory.buffer.byteLength;
+      for (let i = 0; i < 40; i++) {
+        await run();
+      }
+      expect(memory.buffer.byteLength).toEqual(memoryAfterFirstRun);
+    });
+  });
+
+  describe('conda package', () => {
+    let archive;
+
+    before(async () => {
+      const response = await fetch(condaPackageUrl, {
+        signal: AbortSignal.timeout(30_000)
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to download conda package: HTTP ${response.status}`);
+      }
+      archive = new Uint8Array(await response.arrayBuffer());
+    });
+
+    it('extracts the conda package from the README example', async () => {
+      const files = await untarjs.extract(condaPackageUrl);
+      const packageMetadata = JSON.parse(text(files['info/index.json']));
+
+      expect(packageMetadata.name).toEqual('_libgcc_mutex');
+      expect(packageMetadata.version).toEqual('0.1');
+    });
+
+    it('loads the conda package files metadata', async () => {
+      const files = await untarjs.extractDataWithMetadata(archive);
+      const { data, metadata } = files['info/index.json'];
+
+      expect(JSON.parse(text(data)).name).toEqual('_libgcc_mutex');
+      expect(metadata.type).toEqual('file');
+      expect(metadata.size).toEqual(data.length);
+      expect(metadata.mode & 0o400).toEqual(0o400);
+      expect(metadata.mtime > 0).toEqual(true);
+    });
   });
 });

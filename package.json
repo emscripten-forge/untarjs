@@ -12,7 +12,7 @@
     "prettier": "prettier --list-different --write \"src/**/*.ts\"",
     "prettier:check": "prettier --check \"src/**/*.ts\"",
     "eslint": "eslint --ext .ts --fix .",
-    "eslint:check": "eslint --ext .ts."
+    "eslint:check": "eslint --ext .ts ."
   },
   "files": [
     "lib/"
@@ -37,14 +37,7 @@
   },
   "author": "Anastasiia Sliusar",
   "license": "MIT",
-  "dependencies": {
-    "assert": "^2.1.0",
-    "process": "^0.11.10",
-    "url": "^0.11.4"
-  },
   "devDependencies": {
-    "@eslint/js": "^9.13.0",
-    "@types/copyfiles": "^2",
     "@types/node": "^22.8.1",
     "@typescript-eslint/eslint-plugin": "~6.13.2",
     "@typescript-eslint/parser": "~6.13.2",
@@ -52,12 +45,8 @@
     "earl": "^2.0.0",
     "eslint": "~8.55.0",
     "eslint-config-prettier": "~9.1.0",
-    "eslint-plugin-prettier": "~5.0.1",
-    "eslint-plugin-react": "~7.33.2",
-    "globals": "^15.11.0",
     "prettier": "^3.3.3",
     "rimraf": "^3.0.2",
-    "typescript": "^5",
-    "typescript-eslint": "^8.12.2"
+    "typescript": "^5"
   }
 }

@@ -88,6 +88,6 @@ emcc unpack.c -o $WASM_LIB/unpack.js \
     -s INITIAL_MEMORY=16MB \
     -s ENVIRONMENT=web,node \
     -s EXPORTED_RUNTIME_METHODS='["ccall", "cwrap", "getValue", "UTF8ToString", "wasmMemory"]' \
-    -s EXPORTED_FUNCTIONS="['_extract', '_free_extracted_archive', '_malloc', '_free']"
+    -s EXPORTED_FUNCTIONS="['_reader_open', '_reader_next', '_reader_read', '_reader_chunk', '_reader_status', '_reader_error', '_reader_close', '_malloc', '_free']"
 
 echo "Build completed successfully!"
