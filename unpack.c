@@ -3,15 +3,47 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
 #include <archive.h>
 #include <archive_entry.h>
 #include <emscripten.h>
 
+enum FileType {
+    FILE_TYPE_FILE = 0,
+    FILE_TYPE_DIRECTORY = 1,
+    FILE_TYPE_SYMLINK = 2,
+    FILE_TYPE_HARDLINK = 3,
+    FILE_TYPE_OTHER = 4
+};
+
+/*
+ * The memory layout of this struct is read directly from JavaScript (see src/index.ts),
+ * the static asserts below guard it against accidental changes.
+ */
 typedef struct {
     char* filename;
     uint8_t* data;
     size_t data_size;
+    uint32_t mode;      // permission bits (e.g. 0755)
+    uint32_t file_type; // enum FileType
+    char* linkname;     // symlink/hardlink target, NULL if none
+    double mtime;       // modification time in seconds since epoch
+    int32_t uid;
+    int32_t gid;
 } FileData;
+
+_Static_assert(offsetof(FileData, filename) == 0, "FileData layout changed");
+_Static_assert(offsetof(FileData, data) == 4, "FileData layout changed");
+_Static_assert(offsetof(FileData, data_size) == 8, "FileData layout changed");
+_Static_assert(offsetof(FileData, mode) == 12, "FileData layout changed");
+_Static_assert(offsetof(FileData, file_type) == 16, "FileData layout changed");
+_Static_assert(offsetof(FileData, linkname) == 20, "FileData layout changed");
+_Static_assert(offsetof(FileData, mtime) == 24, "FileData layout changed");
+_Static_assert(offsetof(FileData, uid) == 32, "FileData layout changed");
+_Static_assert(offsetof(FileData, gid) == 36, "FileData layout changed");
+_Static_assert(sizeof(FileData) == 40, "FileData layout changed");
 
 typedef struct {
     FileData* files;
@@ -22,8 +54,48 @@ typedef struct {
 
 typedef struct {
     char *linkname;
-    char *target;
+    char *target;     // target path resolved relatively to the archive root
+    char *raw_target; // target as stored in the archive
+    uint32_t mode;
+    double mtime;
+    int32_t uid;
+    int32_t gid;
 } SymlinkInfo;
+
+static uint32_t get_file_type(struct archive_entry* entry) {
+    if (archive_entry_hardlink(entry)) {
+        return FILE_TYPE_HARDLINK;
+    }
+    switch (archive_entry_filetype(entry)) {
+        case AE_IFREG: return FILE_TYPE_FILE;
+        case AE_IFDIR: return FILE_TYPE_DIRECTORY;
+        case AE_IFLNK: return FILE_TYPE_SYMLINK;
+        default: return FILE_TYPE_OTHER;
+    }
+}
+
+static void set_file_metadata(FileData* file, struct archive_entry* entry) {
+    file->mode = (uint32_t)archive_entry_perm(entry);
+    file->file_type = get_file_type(entry);
+    file->mtime = archive_entry_mtime_is_set(entry) ? (double)archive_entry_mtime(entry) : 0;
+    file->uid = (int32_t)archive_entry_uid(entry);
+    file->gid = (int32_t)archive_entry_gid(entry);
+
+    const char* link = archive_entry_hardlink(entry);
+    if (!link) {
+        link = archive_entry_symlink(entry);
+    }
+    file->linkname = link ? strdup(link) : NULL;
+}
+
+static void free_files(FileData* files, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        free(files[i].filename);
+        free(files[i].data);
+        free(files[i].linkname);
+    }
+    free(files);
+}
 
 ExtractedArchive* error_handler(ExtractedArchive* result, const char *error_message, struct archive* archive) {
 
@@ -130,10 +202,13 @@ ExtractedArchive* extract_archive(uint8_t* inputData, size_t inputSize ) {
         files[files_count].filename = strdup(filename);
         files[files_count].data = malloc(entrySize);
         files[files_count].data_size = entrySize;
+        set_file_metadata(&files[files_count], entry);
 
         if (!files[files_count].data) {
             free(files[files_count].filename);
             files[files_count].filename = NULL;
+            free(files[files_count].linkname);
+            files[files_count].linkname = NULL;
             result->fileCount = files_count;
             result->files = files; // otherwise memory is lost, alternatively also everything can be freed.
             error_message = "Memory allocation error for file contents.";
@@ -144,11 +219,7 @@ ExtractedArchive* extract_archive(uint8_t* inputData, size_t inputSize ) {
         while (bytesRead < entrySize) {
             ssize_t ret = archive_read_data(archive, files[files_count].data + bytesRead, entrySize - bytesRead);
             if (ret < 0) {
-                for (size_t i = 0; i <= files_count; i++) {
-                    free(files[i].filename);
-                    free(files[i].data);
-                }
-                free(files);
+                free_files(files, files_count + 1);
                 result->files = NULL;
                 return error_handler(result, archive_error_string(archive), archive);
             }
@@ -195,11 +266,17 @@ ExtractedArchive* extract_archive(uint8_t* inputData, size_t inputSize ) {
             char *link_dir = strdup(archive_entry_pathname(symlink_entry));
             char *dir = dirname(link_dir);
             char *resolved_target_path = join_paths(dir, tgt);
-            free(dir);
+            // `dir` points into `link_dir` (or static storage), it must not be freed
             free(link_dir);
 
             symlinks[symlink_count].linkname = strdup(archive_entry_pathname(symlink_entry));
-            symlinks[symlink_count].target = strdup(resolved_target_path);
+            symlinks[symlink_count].target = resolved_target_path;
+            symlinks[symlink_count].raw_target = strdup(tgt);
+            symlinks[symlink_count].mode = (uint32_t)archive_entry_perm(symlink_entry);
+            symlinks[symlink_count].mtime = archive_entry_mtime_is_set(symlink_entry)
+                ? (double)archive_entry_mtime(symlink_entry) : 0;
+            symlinks[symlink_count].uid = (int32_t)archive_entry_uid(symlink_entry);
+            symlinks[symlink_count].gid = (int32_t)archive_entry_gid(symlink_entry);
             symlink_count++;
         }
 
@@ -234,6 +311,12 @@ ExtractedArchive* extract_archive(uint8_t* inputData, size_t inputSize ) {
             files[files_count].data_size = resolved->data_size;
             files[files_count].data = malloc(resolved->data_size);
             memcpy(files[files_count].data, resolved->data, resolved->data_size);
+            files[files_count].mode = symlinks[i].mode;
+            files[files_count].file_type = FILE_TYPE_SYMLINK;
+            files[files_count].linkname = strdup(symlinks[i].raw_target);
+            files[files_count].mtime = symlinks[i].mtime;
+            files[files_count].uid = symlinks[i].uid;
+            files[files_count].gid = symlinks[i].gid;
 
             files_count++;
         }
@@ -241,6 +324,7 @@ ExtractedArchive* extract_archive(uint8_t* inputData, size_t inputSize ) {
         for (size_t i = 0; i < symlink_count; i++) {
             free(symlinks[i].linkname);
             free(symlinks[i].target);
+            free(symlinks[i].raw_target);
         }
         free(symlinks);
     }
@@ -336,17 +420,16 @@ ExtractedArchive* decompression(uint8_t* inputData, size_t inputSize) {
         files[files_count].filename = strdup(filename);
         files[files_count].data = NULL;
         files[files_count].data_size = 0;
+        set_file_metadata(&files[files_count], entry);
+        // The raw format reports no file type, the decompressed output is a regular file
+        files[files_count].file_type = FILE_TYPE_FILE;
 
         ssize_t ret;
 
         for (;;) {
             ret = archive_read_data(archive, buff, buffsize);
             if (ret < 0) {
-                for (size_t i = 0; i <= files_count; i++) {
-                        free(files[i].filename);
-                        free(files[i].data);
-                    }
-                    free(files);
+                    free_files(files, files_count + 1);
                     result->files = NULL;
                     return error_handler(result, archive_error_string(archive), archive);
             }
@@ -391,12 +474,9 @@ ExtractedArchive* extract(uint8_t* inputData, size_t inputSize, bool decompressi
 EMSCRIPTEN_KEEPALIVE
 void free_extracted_archive(ExtractedArchive* archive) {
     if (!archive) {
-            fprintf(stderr, "No archive\n");
+        fprintf(stderr, "No archive\n");
+        return;
     }
-    for (size_t i = 0; i < archive->fileCount; i++) {
-        free(archive->files[i].filename);
-        free(archive->files[i].data);
-    }
-    free(archive->files);
+    free_files(archive->files, archive->fileCount);
     free(archive);
 }
