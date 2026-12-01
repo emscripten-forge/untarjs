@@ -16,6 +16,24 @@ This package has 2 methods:
 }
 ```
 - exctractData(data) - accepts Uint8Array archive data and returns exracted data in the same format which `extract` method does.
+- extractWithMetadata(url) / extractDataWithMetadata(data) - same as above, but every file also comes with its metadata:
+```
+{
+    "bin/run.sh": {
+        data: Uint8Array,
+        metadata: {
+            mode: 0o755,          // permission bits
+            type: "file",         // "file" | "directory" | "symlink" | "hardlink" | "other"
+            size: 18,             // size of the extracted data in bytes
+            mtime: 1700000000,    // modification time, in seconds since the Unix epoch
+            uid: 1000,
+            gid: 100,
+            linkTarget: undefined // target of the link, for symlinks and hardlinks
+        }
+    },
+    ...
+}
+```
 
 The example of using:
 ```sh
