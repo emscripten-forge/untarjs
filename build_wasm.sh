@@ -3,91 +3,44 @@
 set -e
 
 THIS_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
-ENV_FOLDER="wasm-unpack-env"
 LIBS_FOLDER="libs"
 WASM_LIB="lib"
+EMSDK_VERSION="7.0.5"
 
-if [ -d "$ENV_FOLDER" ]; then
-    echo "Folder '$ENV_FOLDER' already exists."
-else
-    echo "Folder '$ENV_FOLDER' does not exist. Creating it now..."
-    mkdir "$ENV_FOLDER"
-    echo "Folder '$ENV_FOLDER' created."
-fi
-
-if [ -d "$LIBS_FOLDER" ]; then
-    echo "Folder '$LIBS_FOLDER' already exists."
-else
-    echo "Folder '$LIBS_FOLDER' does not exist. Creating it now..."
-    mkdir "$LIBS_FOLDER"
-    echo "Folder '$LIBS_FOLDER' created."
-fi
-
-PREFIX_DIR=$THIS_DIR/wasm-unpack-env
 EMSDK_DIR=$THIS_DIR/libs/emsdk
-PREFIX=$PREFIX_DIR
-
-if [ -z "$MAMBA_EXE" ]; then
-    echo "Error: MAMBA_EXE environment variable is not set."
-    exit 1
-fi
+PREFIX=$THIS_DIR/libs/prefix
 
 cd $THIS_DIR
-
-rm -rf $PREFIX_DIR
-
-echo "Start of compiling emscripten-forge"
+mkdir -p "$LIBS_FOLDER" "$WASM_LIB"
 
 if [ ! -d "$EMSDK_DIR" ]; then
     echo "Cloning emsdk repository..."
-    cd $LIBS_FOLDER
-    git clone https://github.com/emscripten-core/emsdk.git
-    cd $EMSDK_DIR
-    ./emsdk install "4.0.9"
-    ./emsdk activate "4.0.9"
-    cd ..
-else
-    echo "$EMSDK_DIR directory already exists. Skipping clone."
+    git clone https://github.com/emscripten-core/emsdk.git "$EMSDK_DIR"
 fi
+"$EMSDK_DIR/emsdk" install "$EMSDK_VERSION"
+"$EMSDK_DIR/emsdk" activate "$EMSDK_VERSION"
+source "$EMSDK_DIR/emsdk_env.sh"
 
-source $EMSDK_DIR/emsdk_env.sh
-echo "Finish of compiling emscripten-forge"
+# Flags of the host toolchain (e.g. from an active conda environment) would break the wasm build
+unset CFLAGS CPPFLAGS CXXFLAGS LDFLAGS LDLIBS CC CXX AR
 
-if true; then
-    echo "Creating wasm env at $PREFIX_DIR"
-    $MAMBA_EXE create -p $PREFIX_DIR \
-            --platform=emscripten-wasm32 \
-            -c https://prefix.dev/emscripten-forge-4x \
-            -c https://prefix.dev/conda-forge \
-            --yes \
-            zlib bzip2 zstd libiconv libarchive
+# zlib, bzip2, zstd and libarchive, built from source with the same emsdk
+if [ ! -f "$PREFIX/lib/libarchive.a" ]; then
+    ./build_deps.sh
 fi
-
-export PREFIX=$PREFIX_DIR
-export CPPFLAGS="-I$PREFIX/include"
-export LDFLAGS="-L$PREFIX/lib"
-export LDLIBS="-lbz2 -lz -lzstd"
-
-cd $THIS_DIR
 
 echo "Start of compiling unpack.c"
 
-if [ -d "$WASM_LIB" ]; then
-    echo "Folder '$WASM_LIB' already exists."
-else
-    echo "Folder '$WASM_LIB' does not exist. Creating it now..."
-    mkdir "$WASM_LIB"
-    echo "Folder '$WASM_LIB' created."
-fi
-
-emcc unpack.c -o $WASM_LIB/unpack.js \
-    $CPPFLAGS $LDFLAGS \
+# The memory starts small and grows as needed: the archive is never copied into it, so it only
+# holds fixed size buffers and the decompressor state (a WebAssembly memory never shrinks)
+emcc unpack.c fastbz2.c -o $WASM_LIB/unpack.js \
+    -I$PREFIX/include -O3 -msimd128 \
     ${PREFIX}/lib/libarchive.a \
-    ${PREFIX}/lib/libz.a ${PREFIX}/lib/libbz2.a ${PREFIX}/lib/libzstd.a ${PREFIX}/lib/libiconv.a\
-    -s MODULARIZE=1 -s WASM=1 -O3 -s ALLOW_MEMORY_GROWTH=1 \
-    -s INITIAL_MEMORY=16MB \
+    ${PREFIX}/lib/libz.a ${PREFIX}/lib/libbz2.a ${PREFIX}/lib/libzstd.a \
+    -s MODULARIZE=1 -s WASM=1 -s ALLOW_MEMORY_GROWTH=1 \
+    -s INITIAL_MEMORY=1MB \
     -s ENVIRONMENT=web,node \
     -s EXPORTED_RUNTIME_METHODS='["ccall", "cwrap", "getValue", "UTF8ToString", "wasmMemory"]' \
-    -s EXPORTED_FUNCTIONS="['_reader_open', '_reader_next', '_reader_read', '_reader_chunk', '_reader_status', '_reader_error', '_reader_close', '_malloc', '_free']"
+    -s EXPORTED_FUNCTIONS="['_reader_open', '_reader_next', '_reader_read', '_reader_chunk', '_reader_chunk_offset', '_reader_status', '_reader_error', '_reader_close']"
 
 echo "Build completed successfully!"

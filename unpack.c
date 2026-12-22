@@ -9,22 +9,30 @@
 #include <archive_entry.h>
 #include <emscripten.h>
 
+#include "fastbz2.h"
+
 /*
  * Streaming archive reader.
  *
  * Usage from JavaScript (see src/index.ts):
  *
- *   reader = reader_open(data, size, decompression_only)
- *   chunk = reader_chunk(reader)
+ *   Module.untarjsInput = data
+ *   reader = reader_open(data.length, decompression_only)
  *   while ((entry = reader_next(reader))) {
- *     while ((n = reader_read(reader)) > 0) { copy n bytes from chunk }
+ *     while ((n = reader_read(reader)) > 0) {
+ *       copy n bytes from reader_chunk(reader), to offset reader_chunk_offset(reader) of the entry
+ *     }
  *     if (n < 0) { error }
  *   }
  *   if (reader_status(reader) != 1) { error = reader_error(reader) }
  *   reader_close(reader)
  *
- * The archive is read in a single pass and the entries data is never fully held in the WebAssembly heap:
- * it is decompressed chunk by chunk into a fixed size buffer, which JavaScript copies out.
+ * The archive stays in JavaScript memory: it is pulled into the WebAssembly memory piece by piece, as
+ * libarchive needs it (see js_read_input). The data of the entries is never fully held in the WebAssembly
+ * memory either: JavaScript copies it out block by block, straight from the buffers of libarchive.
+ * So the WebAssembly memory (which never shrinks) only holds fixed size buffers and the decompressor state.
+ *
+ * bzip2 is decompressed by fastbz2 (much faster than libbzip2), before libarchive sees the data.
  * The entry returned by reader_next is valid until the next call to reader_next (or reader_close).
  *
  * Symlinks are not returned when they are met in the archive (their target may come later in the archive),
@@ -33,7 +41,16 @@
  * Unresolvable symlinks are skipped.
  */
 
-#define CHUNK_SIZE (1024 * 1024)
+/* Size of the pieces of the archive (or of the bzip2 decompressed data) passed to libarchive */
+#define READ_SIZE (256 * 1024)
+
+/* Copies up to `len` bytes of the archive, from `offset`, to `ptr`. Returns the number of bytes copied. */
+EM_JS(int32_t, js_read_input, (double offset, uint8_t* ptr, int32_t len), {
+    var input = Module["untarjsInput"];
+    var n = Math.max(0, Math.min(len, input.length - offset));
+    HEAPU8.set(input.subarray(offset, offset + n), ptr);
+    return n;
+});
 
 enum FileType {
     FILE_TYPE_FILE = 0,
@@ -103,7 +120,13 @@ typedef struct {
     int32_t returned_count;  // number of entries returned so far
     bool reading_data;       // whether the data of the current entry is being read
     size_t current_size;     // number of bytes of the current entry read so far
-    uint8_t* chunk;          // buffer of CHUNK_SIZE bytes the data is read into
+    const void* chunk;       // last block of data of the current entry (owned by libarchive)
+    double chunk_offset;     // offset of that block in the entry
+
+    double input_size;       // size of the archive
+    double input_offset;     // position of the next byte of the archive to read
+    uint8_t* read_buffer;    // buffer of READ_SIZE bytes the archive (or bzip2 output) is read into
+    fastbz2* bz;             // bzip2 decoder, if the archive is compressed with bzip2
 
     // Path -> (index, size) of the first returned entry with that path and some data: symlink targets
     StringMap files;
@@ -320,38 +343,121 @@ static bool finish_entry_data(ArchiveReader* reader) {
 }
 
 /*
- * Reads the next chunk of data of the current entry into the chunk buffer.
- * Returns the number of bytes read, 0 once all the data of the entry was read, -1 on error.
+ * Reads the next block of data of the current entry, see reader_chunk and reader_chunk_offset.
+ * Returns the size of the block, 0 once all the data of the entry was read, -1 on error.
  */
 EMSCRIPTEN_KEEPALIVE
 int32_t reader_read(ArchiveReader* reader) {
     if (!reader || reader->status != 1) {
         return -1;
     }
-    if (!reader->reading_data) {
-        return 0;
+    while (reader->reading_data) {
+        const void* block;
+        size_t size;
+        la_int64_t offset;
+        int ret = archive_read_data_block(reader->archive, &block, &size, &offset);
+        if (ret == ARCHIVE_EOF) {
+            return finish_entry_data(reader) ? 0 : -1;
+        }
+        if (ret != ARCHIVE_OK) {
+            reader->reading_data = false;
+            set_error(reader, archive_error_string(reader->archive));
+            return -1;
+        }
+        if (size == 0) {
+            continue;
+        }
+        reader->chunk = block;
+        reader->chunk_offset = (double)offset;
+        if ((size_t)offset + size > reader->current_size) {
+            reader->current_size = (size_t)offset + size;
+        }
+        return (int32_t)size;
     }
-
-    ssize_t ret = archive_read_data(reader->archive, reader->chunk, CHUNK_SIZE);
-    if (ret < 0) {
-        reader->reading_data = false;
-        set_error(reader, archive_error_string(reader->archive));
-        return -1;
-    }
-    if (ret == 0) {
-        return finish_entry_data(reader) ? 0 : -1;
-    }
-    reader->current_size += (size_t)ret;
-    return (int32_t)ret;
+    return 0;
 }
 
+/* The last block of data returned by reader_read (owned by libarchive, valid until the next call) */
 EMSCRIPTEN_KEEPALIVE
-uint8_t* reader_chunk(ArchiveReader* reader) {
+const void* reader_chunk(ArchiveReader* reader) {
     return reader ? reader->chunk : NULL;
 }
 
+/* Offset of the last block of data in its entry (blocks are contiguous, except in sparse files) */
 EMSCRIPTEN_KEEPALIVE
-ArchiveReader* reader_open(uint8_t* inputData, size_t inputSize, bool decompressionOnly) {
+double reader_chunk_offset(ArchiveReader* reader) {
+    return reader ? reader->chunk_offset : 0;
+}
+
+/* libarchive callbacks pulling the archive from JavaScript */
+
+static la_ssize_t input_read(struct archive* archive, void* data, const void** buffer) {
+    (void)archive;
+    ArchiveReader* reader = data;
+    int32_t n = js_read_input(reader->input_offset, reader->read_buffer, READ_SIZE);
+    reader->input_offset += n;
+    *buffer = reader->read_buffer;
+    return n;
+}
+
+static la_int64_t input_skip(struct archive* archive, void* data, la_int64_t request) {
+    (void)archive;
+    ArchiveReader* reader = data;
+    double remaining = reader->input_size - reader->input_offset;
+    double skipped = request < remaining ? (double)request : remaining;
+    reader->input_offset += skipped;
+    return (la_int64_t)skipped;
+}
+
+static la_int64_t input_seek(struct archive* archive, void* data, la_int64_t offset, int whence) {
+    (void)archive;
+    ArchiveReader* reader = data;
+    double position = (double)offset;
+    if (whence == SEEK_CUR) {
+        position += reader->input_offset;
+    } else if (whence == SEEK_END) {
+        position += reader->input_size;
+    }
+    if (position < 0 || position > reader->input_size) {
+        return ARCHIVE_FATAL;
+    }
+    reader->input_offset = position;
+    return (la_int64_t)position;
+}
+
+static int32_t bzip2_source(void* data, uint8_t* buffer, int32_t len) {
+    ArchiveReader* reader = data;
+    int32_t n = js_read_input(reader->input_offset, buffer, len);
+    reader->input_offset += n;
+    return n;
+}
+
+static la_ssize_t bzip2_read(struct archive* archive, void* data, const void** buffer) {
+    ArchiveReader* reader = data;
+    int32_t n = fastbz2_read(reader->bz, reader->read_buffer, READ_SIZE);
+    if (n < 0) {
+        archive_set_error(archive, -1, "%s", fastbz2_error(reader->bz));
+        return ARCHIVE_FATAL;
+    }
+    *buffer = reader->read_buffer;
+    return n;
+}
+
+/* Whether the archive is a bzip2 stream (same test as libarchive: header, then a block or end marker) */
+static bool is_bzip2(void) {
+    uint8_t head[10];
+    if (js_read_input(0, head, sizeof(head)) != sizeof(head)) {
+        return false;
+    }
+    static const uint8_t block[6] = {0x31, 0x41, 0x59, 0x26, 0x53, 0x59};
+    static const uint8_t end[6] = {0x17, 0x72, 0x45, 0x38, 0x50, 0x90};
+    return head[0] == 'B' && head[1] == 'Z' && head[2] == 'h' && head[3] >= '1' && head[3] <= '9' &&
+           (memcmp(head + 4, block, 6) == 0 || memcmp(head + 4, end, 6) == 0);
+}
+
+/* Opens the archive of `inputSize` bytes held by JavaScript in Module.untarjsInput */
+EMSCRIPTEN_KEEPALIVE
+ArchiveReader* reader_open(double inputSize, bool decompressionOnly) {
     ArchiveReader* reader = calloc(1, sizeof(ArchiveReader));
     if (!reader) {
         return NULL;
@@ -359,11 +465,19 @@ ArchiveReader* reader_open(uint8_t* inputData, size_t inputSize, bool decompress
     reader->status = 1;
     reader->decompression_only = decompressionOnly;
     reader->current.data_source = -1;
+    reader->input_size = inputSize;
 
-    reader->chunk = malloc(CHUNK_SIZE);
-    if (!reader->chunk) {
+    reader->read_buffer = malloc(READ_SIZE);
+    if (!reader->read_buffer) {
         set_error(reader, "Memory allocation error for the data buffer.");
         return reader;
+    }
+    if (is_bzip2()) {
+        reader->bz = fastbz2_new(bzip2_source, reader);
+        if (!reader->bz) {
+            set_error(reader, "Memory allocation error for the bzip2 decoder.");
+            return reader;
+        }
     }
 
     reader->archive = archive_read_new();
@@ -378,7 +492,15 @@ ArchiveReader* reader_open(uint8_t* inputData, size_t inputSize, bool decompress
         archive_read_support_format_all(reader->archive);
     }
 
-    if (archive_read_open_memory(reader->archive, inputData, inputSize) != ARCHIVE_OK) {
+    archive_read_set_callback_data(reader->archive, reader);
+    if (reader->bz) {
+        archive_read_set_read_callback(reader->archive, bzip2_read);
+    } else {
+        archive_read_set_read_callback(reader->archive, input_read);
+        archive_read_set_skip_callback(reader->archive, input_skip);
+        archive_read_set_seek_callback(reader->archive, input_seek);
+    }
+    if (archive_read_open1(reader->archive) != ARCHIVE_OK) {
         set_error(reader, archive_error_string(reader->archive));
         archive_read_free(reader->archive);
         reader->archive = NULL;
@@ -508,7 +630,8 @@ void reader_close(ArchiveReader* reader) {
     }
     map_free(&reader->files);
     map_free(&reader->symlinks_by_name);
-    free(reader->chunk);
+    free(reader->read_buffer);
+    fastbz2_free(reader->bz);
     for (size_t i = 0; i < reader->symlink_count; i++) {
         free(reader->symlinks[i].linkname);
         free(reader->symlinks[i].target);

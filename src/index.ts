@@ -50,23 +50,16 @@ export const initUntarJS = async (
   /**
    * Reads the archive entries one by one, calling `onFile` for each of them.
    *
-   * The archive is read in a streaming way by unpack.c: the data of the entries is decompressed chunk by chunk
-   * into a fixed size buffer of the WebAssembly memory, and copied into JavaScript memory.
-   * This way the WebAssembly memory (which never shrinks) only needs to hold the archive itself.
+   * The archive is read in a streaming way by unpack.c: it stays in JavaScript memory and is pulled into the
+   * WebAssembly memory piece by piece, and the data of the entries is copied out block by block.
+   * This way the WebAssembly memory (which never shrinks) only holds fixed size buffers and the decompressor
+   * state, whatever the size of the archive.
    */
   const extractEntries = (
     data: Uint8Array,
     decompressionOnly: boolean,
     onFile: (filename: string, data: Uint8Array, filePtr: number) => void
   ): void => {
-    /**Since WebAssembly, memory is accessed using pointers
-      and the first parameter of reader_open from unpack.c, which is Uint8Array of file data, should be a pointer
-      so we have to allocate memory for file data
-    **/
-    const inputPtr = wasmModule._malloc(data.length);
-    if (!inputPtr && data.length) {
-      throw new Error('Memory allocation error for the archive data.');
-    }
     let readerPtr = 0;
 
     const throwReaderError = (): never => {
@@ -78,19 +71,14 @@ export const initUntarJS = async (
     };
 
     try {
-      new Uint8Array(wasmModule.wasmMemory.buffer).set(data, inputPtr);
-      readerPtr = wasmModule._reader_open(
-        inputPtr,
-        data.length,
-        decompressionOnly
-      );
+      wasmModule.untarjsInput = data;
+      readerPtr = wasmModule._reader_open(data.length, decompressionOnly);
       if (!readerPtr) {
         throw new Error('Memory allocation error for the archive reader.');
       }
       if (wasmModule._reader_status(readerPtr) !== 1) {
         throwReaderError();
       }
-      const chunkPtr = wasmModule._reader_chunk(readerPtr);
 
       /**
        * Reads the data of the current entry, `size` is the announced size (-1 if unknown)
@@ -112,9 +100,21 @@ export const initUntarJS = async (
           // Note: the memory buffer must be accessed after the call, as the memory may have grown
           const chunk = new Uint8Array(
             wasmModule.wasmMemory.buffer,
-            chunkPtr,
+            wasmModule._reader_chunk(readerPtr),
             chunkLength
           );
+          // Blocks are contiguous, except in sparse files: holes are zeros
+          const offset = wasmModule._reader_chunk_offset(readerPtr);
+          if (offset > length) {
+            if (!buffer || offset + chunkLength > buffer.length) {
+              if (buffer) {
+                chunks.push(buffer.subarray(0, length));
+                buffer = null;
+              }
+              chunks.push(new Uint8Array(offset - length));
+            }
+            length = offset;
+          }
           if (buffer && length + chunkLength <= buffer.length) {
             buffer.set(chunk, length);
           } else {
@@ -201,7 +201,7 @@ export const initUntarJS = async (
       if (readerPtr) {
         wasmModule._reader_close(readerPtr);
       }
-      wasmModule._free(inputPtr);
+      wasmModule.untarjsInput = undefined;
     }
   };
 
