@@ -2,6 +2,7 @@ import { before, describe, it } from 'node:test';
 import { register } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { spawnSync } from 'node:child_process';
 import { expect } from 'earl';
 
 // Makes lib/ (bundler-oriented ESM) loadable by Node, see lib-loader-hooks.mjs
@@ -83,6 +84,29 @@ const symlink = (name, target, extra = {}) => ({
 });
 
 const text = data => Buffer.from(data).toString();
+
+/** Compresses with the bzip2 command, null if it is not available */
+const bzip2 = (data, level = 9) => {
+  const result = spawnSync('bzip2', ['-c', `-${level}`], {
+    input: data,
+    maxBuffer: 1 << 30
+  });
+  return result.error || result.status !== 0 ? null : result.stdout;
+};
+const noBzip2 = bzip2(Buffer.from('x')) === null && 'the bzip2 command is not available';
+
+/** Data that compresses moderately, deterministic */
+const pseudoText = size => {
+  const words = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta'];
+  const data = Buffer.alloc(size);
+  let seed = 1;
+  let offset = 0;
+  while (offset < size) {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    offset += data.write(`${words[seed >>> 29]}${seed % 1000} `, offset);
+  }
+  return data;
+};
 
 // `printf 'Hello from bzip2\n' | bzip2 -9 | base64`
 const BZIP2_FIXTURE = Buffer.from(
@@ -450,7 +474,67 @@ describe('untarjs', () => {
     });
   });
 
+  describe('bzip2', { skip: noBzip2 }, () => {
+    it('extracts archives of several blocks', async () => {
+      // About 3 bzip2 blocks of 900k, with entries spanning block boundaries
+      const contents = [pseudoText(1500000), pseudoText(5), pseudoText(1200000)];
+      const entries = contents.map((contents, i) => file(`file${i}.txt`, contents));
+      const files = await untarjs.extractData(bzip2(createTar(entries)));
+
+      expect(Object.keys(files)).toEqual(['file0.txt', 'file1.txt', 'file2.txt']);
+      contents.forEach((contents, i) => {
+        expect(Buffer.compare(Buffer.from(files[`file${i}.txt`]), contents)).toEqual(0);
+      });
+    });
+
+    it('decompresses all the streams of concatenated bzip2 data', async () => {
+      const parts = [pseudoText(1000), pseudoText(300000), Buffer.from('end\n')];
+      const data = Buffer.concat(parts.map((part, i) => bzip2(part, i + 1)));
+      const files = await untarjs.extractData(data, true);
+
+      expect(Buffer.compare(Buffer.from(files['data']), Buffer.concat(parts))).toEqual(0);
+    });
+
+    it('rejects corrupted and truncated data', async () => {
+      const archive = bzip2(createTar([file('a.txt', pseudoText(200000))]));
+      const corrupted = Buffer.from(archive);
+      corrupted[archive.length >> 1] ^= 0x10;
+      const consoleError = console.error;
+      console.error = () => {};
+      try {
+        await expect(untarjs.extractData(corrupted)).toBeRejected();
+        await expect(
+          untarjs.extractData(archive.subarray(0, archive.length - 1000))
+        ).toBeRejectedWith('truncated');
+      } finally {
+        console.error = consoleError;
+      }
+    });
+  });
+
   describe('memory', () => {
+    it('does not copy the archive into the WebAssembly memory', async () => {
+      const { untarjs, memory } = await createUntarJS();
+      const initialMemory = memory.buffer.byteLength;
+
+      // An uncompressed archive of 40MB
+      const archive = createTar([file('big.bin', pseudoText(40 * MB))]);
+      const files = await untarjs.extractData(archive);
+
+      expect(files['big.bin'].length).toEqual(40 * MB);
+      expect(memory.buffer.byteLength - initialMemory < 4 * MB).toEqual(true);
+    });
+
+    it('decompresses bzip2 with a bounded memory', { skip: noBzip2 }, async () => {
+      const { untarjs, memory } = await createUntarJS();
+      const content = pseudoText(8 * MB);
+      const files = await untarjs.extractData(bzip2(content), true);
+
+      expect(Buffer.compare(Buffer.from(files['data']), content)).toEqual(0);
+      // The decoder state of a 900k block: about 8MB
+      expect(memory.buffer.byteLength < 16 * MB).toEqual(true);
+    });
+
     it('does not hold the extracted data in the WebAssembly memory', async () => {
       const { untarjs, memory } = await createUntarJS();
       const initialMemory = memory.buffer.byteLength;

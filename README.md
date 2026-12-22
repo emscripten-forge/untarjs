@@ -85,4 +85,9 @@ yarn run build  # compiles the TypeScript sources and unpack.c to WebAssembly
 yarn run test
 ```
 
-The build downloads `libarchive` and its compression libraries from [emscripten-forge](https://github.com/emscripten-forge/recipes). Supporting another format or compression requires building `libarchive` with it (see the [libarchive recipe](https://github.com/emscripten-forge/recipes/blob/main/recipes/recipes_emscripten/libarchive/build.sh)) before running `yarn run build` again.
+The build installs emsdk (in `libs/emsdk`), then `build_deps.sh` downloads and builds `libarchive` and its compression libraries (zlib-ng, bzip2, zstd) from source into `libs/prefix`, for speed (`-O3`, WebAssembly SIMD). Delete `libs/prefix` to rebuild them, e.g. after changing their versions or options. Supporting another format or compression requires enabling it in `build_deps.sh`.
+
+### How it works
+
+- The archive stays in JavaScript memory: libarchive pulls it into the WebAssembly memory piece by piece, through read, seek and skip callbacks. The data of the entries is copied out block by block, straight from the buffers of libarchive. So the WebAssembly memory, which never shrinks, only holds fixed size buffers and the decompressor state: a few MB, whatever the size of the archive.
+- bzip2 is decompressed by `fastbz2.c` rather than libbzip2, before libarchive sees the data. libbzip2 decodes Huffman codes one bit at a time, from a resumable state machine. `fastbz2.c` pulls its input instead, so it decodes whole blocks with table-driven Huffman decoding, and walks the inverse BWT from both ends at once. It is about 1.5x faster.
